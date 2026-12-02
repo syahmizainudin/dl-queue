@@ -69,6 +69,7 @@ Both must pass before you hand work back. CI pins ruff (`RUFF_VERSION` in `ci.ym
 - **Nothing here knows about converting.** Tools built on this pass options through `after` (validated by their `check_after`) and act in `on_saved`. Don't add converter-specific fields to `Download`.
 - **Queue state changes happen under `self._cond`.** Call `_emit` outside the lock. Workers check `job.cancel` between chunks, and `urlopen` has a timeout, so a stalled server can't block cancel forever.
 - **The page must work offline and in dark mode.** Colours are CSS variables on `:root`, with a `prefers-color-scheme: dark` override. `render()` rewrites only the stats and table body every second; keep forms and the folder-picker `<dialog>` outside those. Only per-browser conveniences go in `localStorage` (save-to folder, auth mode), and the API key only when the user ticks "Remember".
+- **Its look follows harbor's `docs/design.md`** (colours, pieces, behaviour, words), because harbor's Download tab is this page's body (`harbor/ui/download.html`). Carry a page change over there by hand. Where this page differs: it's one page with no sidebar, sub-tabs, accounts, lanes or presets (those are harbor's), and `store` keys use the `cbzwebp.` prefix, the same as cbz-webp's and harbor's pages.
 - **Keep the shared code in step with cbz-webp.** This repo can't depend on cbz-webp (it would pull in Pillow), so it carries copies. harbor's tests compare the three Python copies and fail when they drift; the page markup you compare by eye. When you change one side, change the other:
 
   | Here | In cbz-webp |
@@ -76,7 +77,7 @@ Both must pass before you hand work back. CI pins ruff (`RUFF_VERSION` in `ci.ym
   | `class BaseQueue` in `dlqueue/basequeue.py` | `class BaseQueue` in `cbzwebp/jobqueue.py` |
   | the generic server part of `dlqueue/web.py` (between the `generic server part` markers) | the same part of `cbzwebp/web.py` |
   | `normalize_path` in `dlqueue/paths.py` | `normalize_path` in `cbzwebp/core.py` |
-  | the folder-picker markup, CSS and JS in `ui.html` | the same in `cbzwebp/ui.html` and harbor's `harbor/ui.html` |
+  | the folder-picker markup, CSS and JS in `ui.html` | the same in `cbzwebp/ui.html` and harbor's `harbor/ui/shell.html` |
 
 ## Releasing
 
