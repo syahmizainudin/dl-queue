@@ -60,6 +60,9 @@ class _Transient(Exception):
         self.retry_after = retry_after
 
 
+TryLater = _Transient  # what a host's ``url_for`` raises when a later attempt may work
+
+
 def _retry_after(headers) -> float | None:
     try:
         return max(0.0, float(headers.get("Retry-After", "")))
@@ -290,6 +293,7 @@ class DownloadQueue(BaseQueue):
         lanes: list[Lane] | None = None,
         fair: bool = False,
         auth_for: Callable[[Download], Auth | None] | None = None,
+        url_for: Callable[[Download], str | None] | None = None,
     ):
         """``check_after`` validates/normalizes ``after`` when jobs are added (raise ValueError).
 
@@ -311,6 +315,12 @@ class DownloadQueue(BaseQueue):
         ``auth_for``: for a download added with an ``auth_ref``, called at each attempt (outside the
         queue's lock) to get the Auth to send. None sends the download's own ``auth``; a ValueError
         fails the download with its message.
+
+        ``url_for``: for a download added with an ``auth_ref``, called at each attempt before
+        ``auth_for``, to get the address to fetch instead of ``url`` (a link that expires, made
+        fresh each time). None fetches ``url`` as usual. The address is treated as a secret: it is
+        requested without a key, and never kept on the job or named in a message. A ValueError
+        fails the download with its message; ``TryLater(reason, retry_after)`` is retried.
         """
         super().__init__(workers, on_change)
         if retries < 0 or backoff < 0:
@@ -329,6 +339,7 @@ class DownloadQueue(BaseQueue):
         self._lanes_paused: set[str] = set()
         self.fair = bool(fair)
         self.auth_for = auth_for
+        self.url_for = url_for
         self._started = False
         self._worker_threads = 0
         if lanes:
@@ -564,9 +575,11 @@ class DownloadQueue(BaseQueue):
         with self._names:
             self._reserved.discard(path)
 
-    def _pick_name(self, job: Download, resp) -> str:
+    def _pick_name(self, job: Download, resp, given: str | None = None) -> str:
+        """``given``: the address from ``url_for``, which names the file better than ``url`` does."""
         for candidate in (
             disposition_name(resp.headers.get("Content-Disposition")),
+            urlsplit(given or "").path,
             urlsplit(job.url).path,
             urlsplit(resp.url or "").path,
         ):
@@ -639,9 +652,44 @@ class DownloadQueue(BaseQueue):
                 raise DownloadError(str(e)) from None
         return job.auth
 
+    def _given_url(self, job: Download) -> str | None:
+        """The address ``url_for`` gives for this attempt, or None to fetch the job's own URL."""
+        if not job.auth_ref or self.url_for is None:
+            return None
+        try:
+            url = self.url_for(job)
+        except ValueError as e:
+            raise DownloadError(str(e)) from None
+        if url is None:
+            return None
+        try:
+            return check_url(url)
+        except ValueError:  # its text has the address
+            raise DownloadError("the link for this download isn't an http(s) address") from None
+
     def _attempt(self, job: Download, state: dict) -> None:
+        """One attempt. An address from ``url_for`` is a secret, and error texts can repeat it, so
+        then a failure says only what kind it was."""
+        given = self._given_url(job)
+        if job.cancel.is_set():
+            raise DownloadCancelled()
+        if given is None:
+            return self._fetch(job, state, *self._auth(job).apply(job.url))
+        try:
+            self._fetch(job, state, given, {}, given)
+        except _Transient as e:
+            cause = e.__cause__
+            what = f"HTTP {cause.code}" if isinstance(cause, HTTPError) else "the connection failed"
+            raise _Transient(what, e.retry_after) from None
+        except HTTPError as e:
+            raise DownloadError(f"HTTP {e.code} from the file's server") from None
+        except ValueError:
+            raise DownloadError("the link for this download can't be fetched") from None
+
+    def _fetch(
+        self, job: Download, state: dict, url: str, headers: dict[str, str], given: str | None = None
+    ) -> None:
         """One request. Raises _Transient for failures worth retrying; renames the .part when done."""
-        url, headers = self._auth(job).apply(job.url)
         req = Request(url, headers={"User-Agent": USER_AGENT})
         for k, v in headers.items():
             req.add_unredirected_header(k, v)  # not re-sent on redirect
@@ -669,7 +717,7 @@ class DownloadQueue(BaseQueue):
 
         with resp:
             if state["path"] is None:
-                state["name"] = self._pick_name(job, resp)
+                state["name"] = self._pick_name(job, resp, given)
                 path = self._reserve(Path(job.dest_dir), state["name"])
                 state["path"] = path
                 state["part"] = part = path.with_name(path.name + PART_SUFFIX)

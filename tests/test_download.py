@@ -12,7 +12,7 @@ from unittest import mock
 from helpers import FileServer
 
 from dlqueue.basequeue import CANCELLED, DONE, FAILED
-from dlqueue.download import Auth, DownloadQueue, Lane, disposition_name, safe_name
+from dlqueue.download import Auth, DownloadQueue, Lane, TryLater, disposition_name, safe_name
 
 KEY = FileServer.KEY
 
@@ -558,6 +558,97 @@ class AuthForTests(unittest.TestCase):
         for bad in ("a\nb", "x" * 201):
             with self.assertRaises(ValueError):
                 self.q.add([self.server.base + "/files/f.zip"], self.dir, auth_ref=bad)
+
+
+class UrlForTests(unittest.TestCase):
+    """url_for: the host gives the address to fetch at each attempt, and it never shows."""
+
+    SECRET = "s3cretlink"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.server = FileServer()
+        self.q = None
+
+    def tearDown(self):
+        if self.q:
+            self.q.shutdown()
+        self.server.close()
+        self.tmp.cleanup()
+
+    def run_url(self, url_for, auth_ref="debrid", retries=0, url="https://example.invalid/d/ABC", **kw):
+        q = DownloadQueue(workers=1, timeout=10, retries=retries, backoff=0, url_for=url_for, **kw)
+        self.q, self.seen = q, []
+        q.on_change = lambda j: self.seen.append(json.dumps(j.to_dict()))
+        q.start()
+        (job,), _ = q.add([url], self.dir, auth_ref=auth_ref)
+        q.wait_idle()
+        self.assertNotIn(self.SECRET, "".join(self.seen) + json.dumps(job.to_dict()) + repr(job))
+        return job
+
+    def test_fetches_the_given_address_without_a_key(self):
+        asked = []
+
+        def auth_for(job):
+            asked.append(job.id)
+            return Auth("bearer", FileServer.KEY)
+
+        job = self.run_url(
+            lambda j: f"{self.server.base}/files/Show%2001.zip?t={self.SECRET}", auth_for=auth_for
+        )
+        self.assertEqual(job.state, DONE, job.message)
+        self.assertEqual((job.url, job.filename), ("https://example.invalid/d/ABC", "Show 01.zip"))
+        self.assertEqual(asked, [])
+
+    def test_asked_again_at_each_attempt(self):
+        calls = []
+
+        def url_for(job):
+            calls.append(job.attempts)
+            return f"{self.server.base}/flaky/1/b.zip?t={self.SECRET}"
+
+        self.assertEqual(self.run_url(url_for, retries=1).state, DONE)
+        self.assertEqual(calls, [1, 2])
+
+    def test_failures_never_name_the_address(self):
+        s = self.SECRET
+        for given, message in (
+            (f"{self.server.base}/secure/{s}.zip", "HTTP 401 from the file's server"),
+            (f"http://127.0.0.1:1/{s}", "the connection failed"),
+            (f"http://127.0.0.1:1/{s} x", "the connection failed"),  # http.client repeats this one
+            (f"ftp://127.0.0.1/{s}", "the link for this download isn't an http(s) address"),
+            (f"http://127.0.0.1:{s}/a", "the connection failed"),
+        ):
+            with self.subTest(given):
+                job = self.run_url(lambda j, given=given: given)
+                self.assertEqual((job.state, job.message), (FAILED, message))
+                self.q.shutdown()
+
+    def test_a_later_attempt(self):
+        def url_for(job):
+            if job.attempts == 1:
+                raise TryLater("the service is busy", 0)
+            return self.server.base + "/files/a.zip"
+
+        job = self.run_url(url_for, retries=1)
+        self.assertEqual(job.state, DONE)
+        self.assertTrue(any("the service is busy" in x for x in self.seen))
+
+    def test_a_refusal_fails_with_its_message(self):
+        def url_for(job):
+            raise ValueError("the service doesn't have this file")
+
+        job = self.run_url(url_for, retries=3)
+        self.assertEqual(
+            (job.state, job.message, job.attempts), (FAILED, "the service doesn't have this file", 1)
+        )
+
+    def test_none_and_no_ref_fetch_the_url_itself(self):
+        url = self.server.base + "/files/e.zip"
+        self.assertEqual(self.run_url(lambda j: None, url=url).state, DONE)
+        self.q.shutdown()
+        self.assertEqual(self.run_url(lambda j: 1 / 0, auth_ref="", url=url).state, DONE)
 
 
 class LaneTests(unittest.TestCase):

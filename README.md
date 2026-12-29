@@ -96,6 +96,8 @@ q.shutdown()
 
 **Keys from the host:** `DownloadQueue(auth_for=lambda job: Auth("bearer", key_for(job.url)))` with `q.add(urls, folder, auth_ref="site")` asks for the key at each attempt instead of storing it on the download (used by harbor's saved site keys). Returning None sends the download's own `auth`.
 
+**Addresses from the host:** `DownloadQueue(url_for=lambda job: fresh_link(job.url))` gives the address to fetch at each attempt, for downloads added with an `auth_ref`. Use it for links that expire. The address never shows in the job, its messages or its state. Return None for the job's own URL, and raise `TryLater(reason, seconds)` when a later attempt may work.
+
 **Taking turns between sites:** `--fair` (or `DownloadQueue(fair=True)`) starts the next download from the site with the fewest downloads running in its lane, instead of first queued, first started. Queue 50 links from one site and 5 from another, and with 2 at once one of each runs.
 
 `dlqueue.web.serve(port, page, apis)` and `DownloadAPI` let another tool put the download queue on its own page. [cbz-webp](https://github.com/syahmizainudin/cbz-webp) converts the downloaded archives to WebP.
