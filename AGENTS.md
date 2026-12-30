@@ -12,7 +12,7 @@ It is one of three related repos:
 |---|---|
 | `dl-queue` (this one, public) | The downloader |
 | `cbz-webp` (public) | The archive converter. Independent of this repo |
-| `harbor` (private) | Installs both and serves them on one two-tab page. It imports `DownloadQueue`, `Auth`, `DownloadAPI` and the `on_saved`/`check_after` hooks, so treat those as public API |
+| `harbor` (public) | Installs both and serves them on one two-tab page. It imports `DownloadQueue`, `Auth`, `DownloadAPI` and the `on_saved`/`check_after` hooks, so treat those as public API |
 
 | Path | What it is |
 |---|---|
