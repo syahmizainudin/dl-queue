@@ -2,7 +2,7 @@
 
 Each release has a `## <version>` section. The release pipeline publishes that section as the GitHub release notes, and refuses to release a version without one.
 
-## Unreleased
+## 0.7.1
 
 - **For hosts:** a `FileBody` is read through its `open()`, which an API may override to stream a file that is still arriving. Nothing changes for a plain file.
 
