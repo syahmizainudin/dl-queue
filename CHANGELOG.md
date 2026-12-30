@@ -2,6 +2,10 @@
 
 Each release has a `## <version>` section. The release pipeline publishes that section as the GitHub release notes, and refuses to release a version without one.
 
+## Unreleased
+
+- **For hosts:** a `FileBody` is read through its `open()`, which an API may override to stream a file that is still arriving. Nothing changes for a plain file.
+
 ## 0.7.0
 
 - **The address from the host at each attempt:** `DownloadQueue(url_for=)`. A download added with an `auth_ref` asks `url_for(job)` what to fetch at every attempt, for services whose links expire. The answer is treated as a secret: it is requested without a key, never kept on the job, and a failure says only what kind it was. None fetches the job's own URL, a `ValueError` fails the download with its message, and `TryLater(reason, retry_after)` is retried.

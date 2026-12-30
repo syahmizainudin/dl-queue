@@ -438,6 +438,13 @@ class AuthServerTests(TmpDir):
         self.assertIsNone(current_user())
 
 
+class Arriving(FileBody):
+    """A body with a reader of its own, whose last 100 bytes never come."""
+
+    def open(self):
+        return io.BytesIO(self.path.read_bytes()[:-100])
+
+
 class ReachTests(TmpDir):
     """Allowed host names, HTTPS, a trusted reverse proxy, the client address, and file bodies."""
 
@@ -454,6 +461,8 @@ class ReachTests(TmpDir):
         def get(self, action, query):
             if action == "file":
                 return 200, {"Content-Type": "application/octet-stream"}, FileBody(self.path)
+            if action == "arriving":
+                return 200, {"Content-Type": "application/octet-stream"}, Arriving(self.path)
             return 404, {"Content-Type": "application/json"}, b"{}"
 
     def start(self, **kw):
@@ -594,6 +603,14 @@ class ReachTests(TmpDir):
         )  # one range only
         for junk in ("bytes=abc-", "bytes=-", "bytes=1-x", "items=0-1"):  # malformed: ignored
             self.assertEqual(self.req(port, "GET", "/api/x/file", {"Range": junk})[0], 200, junk)
+
+    def test_a_body_with_its_own_reader(self):
+        port = self.start()
+        status, _, raw = self.req(port, "GET", "/api/x/arriving", {"Range": "bytes=10-19"})
+        self.assertEqual((status, raw), (206, self.data[10:20]))
+        with self.assertRaises(http.client.IncompleteRead) as cut:  # it ends early: never a full answer
+            self.req(port, "GET", "/api/x/arriving")
+        self.assertEqual(cut.exception.partial, self.data[:-100])
 
 
 if __name__ == "__main__":

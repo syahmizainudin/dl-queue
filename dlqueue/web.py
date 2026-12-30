@@ -68,12 +68,19 @@ CHUNK = 256 * 1024
 class FileBody:
     """A file an API's ``get`` returns as the body, instead of bytes: the server streams it in
     chunks and answers a single ``Range: bytes=`` request with 206. The API finds the path itself
-    (by id); it never comes from the request."""
+    (by id); it never comes from the request.
+
+    An API whose file is still arriving overrides ``open``: the server uses what it returns in a
+    ``with``, and only calls ``seek`` and ``read``. A ``read`` may wait; ``b""`` before the end drops
+    the connection, and the client sees an answer cut short."""
 
     def __init__(self, path, filename: str | None = None):
         self.path = Path(path)
         self.size = self.path.stat().st_size
         self.filename = filename
+
+    def open(self):
+        return open(self.path, "rb")
 
 
 def _byte_range(header: str | None, size: int) -> tuple[int, int] | None:
@@ -311,7 +318,7 @@ def make_handler(
             for k, v in headers.items():
                 self.send_header(k, v)
             self.end_headers()
-            with open(body.path, "rb") as f:
+            with body.open() as f:
                 f.seek(first)
                 left = length
                 while left > 0:
