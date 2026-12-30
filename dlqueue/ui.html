@@ -5,18 +5,27 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Download Queue</title>
 <style>
+  /* harbor colours: start. The same text in every page: harbor's ui/shell.html, login.html and extension/popup.html,
+     and the pages of cbz-webp, dl-queue, cbz-shelf, rpgm-shelf and video-shelf. shell.html has the original. */
   :root {
-    --bg: #f6f7f9; --panel: #ffffff; --text: #1d2330; --muted: #667085; --line: #e3e6eb;
-    --accent: #2f6fed; --accent-text: #fff; --ok: #16794c; --warn: #a15c00; --bad: #c0362c;
-    --run: #2f6fed; --bar: #e8edf7; --chip: #eef1f5; --hover: #f1f4f9; --shadow: 0 10px 30px rgba(16,24,40,.18);
+    --bg: #edf1f4; --panel: #ffffff; --field: #f6f8fa; --text: #10263d; --muted: #4d6076; --line: #d3dce4;
+    --accent: #1d56c9; --accent-text: #ffffff; --ok: #14704a; --warn: #8f5200; --bad: #b32a24;
+    --run: #1d56c9; --bar: #dbe4ee; --chip: #e3ebf6; --hover: #eef3f9; --shadow: 0 10px 30px rgba(6,16,28,.18);
+    --hull: #12305a; --hull-text: #d6e4f5; --hull-on: #24497d; --hull-bright: #ffffff; --signal: #f2be22; --signal-text: #10263d;
+    --flag-blue: #1f57b8; --flag-red: #c8322b; --flag-yellow: #f2be22; --flag-white: #ffffff; --flag-edge: #7c8da0;
+    color-scheme: light dark;  /* native scrollbars and controls follow the theme */
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #12151b; --panel: #1a1f27; --text: #e6e9ef; --muted: #98a2b3; --line: #2a313c;
-      --accent: #5b8cff; --accent-text: #0b1020; --ok: #4cc38a; --warn: #f0a742; --bad: #ff6b5e;
-      --run: #5b8cff; --bar: #252c38; --chip: #232a35; --hover: #222833; --shadow: 0 10px 30px rgba(0,0,0,.5);
+      --bg: #0d1926; --panel: #152536; --field: #0f1e2d; --text: #e3ecf4; --muted: #9db0c3; --line: #2a3d51;
+      --accent: #8ab4ff; --accent-text: #0a1b33; --ok: #5fd09b; --warn: #f0b04e; --bad: #ff8d84;
+      --run: #8ab4ff; --bar: #263a50; --chip: #1e3550; --hover: #1b2f45; --shadow: 0 10px 30px rgba(0,0,0,.5);
+      --hull: #0a1420; --hull-text: #b9cbe0; --hull-on: #1c3554;
+      --flag-blue: #3f7be0; --flag-white: #f3f6f9; --flag-edge: #5b6f85;
     }
   }
+  ::placeholder { color: var(--muted); opacity: 1; }  /* a browser's own grey is too faint */
+  /* harbor colours: end */
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text);
          font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
@@ -29,7 +38,7 @@
   .label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
   .label-row label { margin: 0; }
   textarea, input[type=text], input[type=password], input[type=number], select {
-    padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: inherit; }
+    padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--field); color: var(--text); font: inherit; }
   textarea { width: 100%; min-height: 64px; font: 13px ui-monospace, Menlo, Consolas, monospace; resize: vertical; }
   .mono { font: 13px ui-monospace, Menlo, Consolas, monospace; }
   .field { display: flex; gap: 8px; }
