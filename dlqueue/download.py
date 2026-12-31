@@ -13,7 +13,9 @@ Rules (see AGENTS.md):
   * temporary failures (timeouts, dropped connections, 5xx, 408/429, short reads) are retried
     with backoff; the ``.part`` is kept between attempts and continued with an HTTP Range request
     when the server supports it and the file hasn't changed (``If-Range``). The final failure or
-    a cancel removes the ``.part``.
+    a cancel removes the ``.part``;
+  * with ``keep_parts``, a host that saves its jobs can continue one after a restart, from its last
+    safe point (``Download.resume``): the size up to which the ``.part`` is known to be on the disk.
 """
 
 from __future__ import annotations
@@ -41,6 +43,9 @@ CHUNK = 256 * 1024
 RETRY_STATUS = {408, 425, 429, 500, 502, 503, 504}
 MAX_DELAY = 60.0  # cap for backoff and Retry-After, in seconds
 USER_AGENT = f"dl-queue/{__version__}"
+# With ``keep_parts``: how often a running download gets a new safe point, whichever comes first.
+SAFE_BYTES = 64 * 1024 * 1024
+SAFE_SECONDS = 60.0
 
 
 class DownloadCancelled(Exception):
@@ -143,6 +148,10 @@ class Download:
     # A reference the host turns into an Auth at each attempt (``DownloadQueue(auth_for=)``), so a
     # saved key never sits on the job. Never secret itself.
     auth_ref: str = ""
+    # The last safe point, for a host that saves its jobs: ``filename``, ``size`` (that much of the
+    # ``.part`` is on the disk) and ``validator`` (proof for ``If-Range``). None: nothing to continue.
+    # Replaced whole, never changed in place.
+    resume: dict | None = None
     state: str = QUEUED
     done: int = 0  # bytes received
     total: int = 0  # Content-Length, 0 when the server did not send one
@@ -162,7 +171,7 @@ class Download:
         self._url_name = safe_name(urlsplit(self.url).path) or self.url
 
     def to_dict(self) -> dict:
-        d = {k: v for k, v in self.__dict__.items() if k not in ("auth", "cancel", "_url_name")}
+        d = {k: v for k, v in self.__dict__.items() if k not in ("auth", "cancel", "resume", "_url_name")}
         d["auth_mode"] = self.auth.mode  # the key itself is never exposed
         d["name"] = self.filename or self._url_name
         return d
@@ -177,6 +186,30 @@ class Download:
             self.lane,
             self.auth_ref,
         )
+
+
+def _same_file(validator: str, headers) -> bool:
+    """Whether a 206 is from the file ``validator`` came from. ``If-Range`` asks for that, but not every
+    server heeds it. An answer that doesn't say is believed."""
+    is_date = re.match(r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,? ", validator)  # else an ETag, quoted or not
+    now = headers.get("Last-Modified" if is_date else "ETag")
+    return now is None or now.removeprefix("W/") == validator  # made weak on the way is no change
+
+
+def check_resume(resume: dict) -> dict:
+    """A saved ``Download.resume`` as ``add`` takes it, or ValueError. The name must be a bare file name:
+    it picks the ``.part`` that is cut, continued or removed."""
+    try:
+        name, size, validator = resume["filename"], resume["size"], resume["validator"]
+    except (TypeError, KeyError):
+        raise ValueError("resume needs a filename, a size and a validator") from None
+    if not isinstance(name, str) or name in ("", ".", "..") or re.search(r"[/\\\x00]", name):
+        raise ValueError("resume: not a file name")
+    if not isinstance(size, int) or isinstance(size, bool) or size < 1:
+        raise ValueError("resume: not a size")
+    if not isinstance(validator, str) or not validator or re.search(r"[\r\n]", validator):
+        raise ValueError("resume: not a validator")
+    return {"filename": name, "size": size, "validator": validator}
 
 
 def parse_size(text: str) -> int:
@@ -294,6 +327,7 @@ class DownloadQueue(BaseQueue):
         fair: bool = False,
         auth_for: Callable[[Download], Auth | None] | None = None,
         url_for: Callable[[Download], str | None] | None = None,
+        keep_parts: bool = False,
     ):
         """``check_after`` validates/normalizes ``after`` when jobs are added (raise ValueError).
 
@@ -321,6 +355,12 @@ class DownloadQueue(BaseQueue):
         fresh each time). None fetches ``url`` as usual. The address is treated as a secret: it is
         requested without a key, and never kept on the job or named in a message. A ValueError
         fails the download with its message; ``TryLater(reason, retry_after)`` is retried.
+
+        ``keep_parts``: for a host that saves its jobs and adds them again after a restart, with
+        ``add(resume=)``. A running download gets a safe point (``job.resume``) every ``SAFE_BYTES``
+        or ``SAFE_SECONDS``, each announced through ``on_change``, and ``shutdown`` keeps the
+        ``.part`` of a download that has one. Before such a ``.part`` is overwritten, ``resume`` is
+        set to None and announced: a host must have saved that when its ``on_change`` returns.
         """
         super().__init__(workers, on_change)
         if retries < 0 or backoff < 0:
@@ -340,6 +380,7 @@ class DownloadQueue(BaseQueue):
         self.fair = bool(fair)
         self.auth_for = auth_for
         self.url_for = url_for
+        self.keep_parts = bool(keep_parts)
         self._started = False
         self._worker_threads = 0
         if lanes:
@@ -508,9 +549,13 @@ class DownloadQueue(BaseQueue):
         after: dict | None = None,
         lane: str = "",
         auth_ref: str = "",
+        resume: dict | None = None,
     ) -> tuple[list[Download], int]:
         """Queue each URL not already queued/running for the same folder, in ``lane`` ("" for the
-        default lane), with ``auth_ref`` for ``auth_for``. Returns (added, dupes)."""
+        default lane), with ``auth_ref`` for ``auth_for``. Returns (added, dupes).
+
+        ``resume``: a ``job.resume`` saved earlier, for one URL: continue its ``.part``. When that
+        file can't be trusted it is removed and the download starts over."""
         urls = [check_url(u) for u in urls if u.strip()]
         if not urls:
             raise ValueError("give at least one URL")
@@ -527,10 +572,19 @@ class DownloadQueue(BaseQueue):
         auth_ref = str(auth_ref or "")
         if len(auth_ref) > AUTH_REF_MAX or any(ord(c) < 32 for c in auth_ref):
             raise ValueError(f"auth_ref is at most {AUTH_REF_MAX} characters on one line")
-        added, dupes = [], 0
+        if resume is not None:
+            if len(urls) != 1:
+                raise ValueError("resume is for one URL")
+            resume = check_resume(resume)
         with self._cond:
             if lane and lane not in self._lanes:
                 raise ValueError(f"there is no download lane {lane!r}")
+        if resume is not None and not self._hold_part(dest, resume):
+            resume = None
+        added, dupes = [], 0
+        with self._cond:
+            if lane not in self._lanes:
+                lane = ""  # removed since the check above: the default lane, as for a queued one
             active = {self._dedup_key(j) for j in self._jobs.values() if j.state in ACTIVE}
             for url in urls:
                 if (url, str(dest)) in active:
@@ -546,9 +600,15 @@ class DownloadQueue(BaseQueue):
                         dict(after),
                         lane,
                         auth_ref,
+                        resume,
+                        filename=resume["filename"] if resume else None,
                     )
                 )
             self._enqueue(added)
+        if resume is not None and not added:  # a duplicate: the one already queued has its own file
+            path = dest / resume["filename"]
+            path.with_name(path.name + PART_SUFFIX).unlink(missing_ok=True)
+            self._release(path)
         for j in added:
             self._emit(j)
         return added, dupes
@@ -556,7 +616,61 @@ class DownloadQueue(BaseQueue):
     def _dedup_key(self, job: Download):
         return (job.url, job.dest_dir)
 
+    def cancel(self, job_id: int) -> bool:
+        with self._cond:
+            job = self._jobs.get(job_id)
+        changed = super().cancel(job_id)
+        if changed:
+            self._drop_waiting([job])
+        return changed
+
+    def cancel_all(self) -> int:
+        before = self.jobs()  # one may be cleared, or added, meanwhile: look at both lists
+        changed = super().cancel_all()
+        self._drop_waiting(before + self.jobs())
+        return changed
+
+    def _after_shutdown(self) -> None:
+        if not self.keep_parts:
+            self._drop_waiting(self.jobs())
+
+    def _drop_waiting(self, jobs: list[Download]) -> None:
+        """Remove the ``.part`` of each job that was cancelled before it ran. One that ran removes
+        its own (``_run``)."""
+        for job in jobs:
+            with self._cond:  # taken once, or a second cancel could remove a later download's file
+                resume = job.resume if job.state == CANCELLED and job.started_at is None else None
+                if resume:
+                    job.resume = None
+            if resume:
+                path = Path(job.dest_dir) / resume["filename"]
+                try:
+                    path.with_name(path.name + PART_SUFFIX).unlink(missing_ok=True)
+                except OSError as e:  # the others' files must still go
+                    job.message = f"cancelled; its partial file couldn't be removed: {e.strerror}"
+                finally:
+                    self._release(path)
+
     # ------------------------------------------------------------ work
+    def _hold_part(self, folder: Path, resume: dict) -> bool:
+        """Cut the ``.part`` in ``resume`` back to its safe size and hold its name until the download
+        ends. False, with the ``.part`` removed, when it isn't the file that was saved or its name
+        is taken."""
+        path = folder / resume["filename"]
+        part = path.with_name(path.name + PART_SUFFIX)
+        with self._names:
+            if path in self._reserved:  # another download's file: leave it alone
+                return False
+            try:
+                if not path.exists() and part.is_file() and part.stat().st_size >= resume["size"]:
+                    os.truncate(part, resume["size"])
+                    self._reserved.add(path)
+                    return True
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass  # can't be read or changed: ``_reserve`` picks another name
+            return False
+
     def _reserve(self, folder: Path, name: str) -> Path:
         """Pick a free file name in ``folder`` and hold it until released."""
         p = PurePosixPath(name)
@@ -590,6 +704,13 @@ class DownloadQueue(BaseQueue):
 
     def _run(self, job: Download) -> None:
         state: dict = {"path": None, "part": None, "validator": None, "name": None}
+        state["restored"] = False  # continuing a ``.part`` from before a restart: said on the job once
+        state["unsafe"] = False  # a flush of this ``.part`` failed: no more safe points for it
+        if job.resume:
+            name = job.resume["filename"]
+            path = Path(job.dest_dir) / name
+            state.update(path=path, part=path.with_name(name + PART_SUFFIX), name=name, restored=True)
+            state["validator"] = job.resume["validator"]
         try:
             while True:
                 job.attempts += 1
@@ -610,7 +731,11 @@ class DownloadQueue(BaseQueue):
                         raise DownloadCancelled() from None
                     job.message = ""
         except (DownloadCancelled, DownloadError, OSError, ValueError) as e:
+            # Whatever ended it: a stalled read can fail before the worker sees the shutdown's cancel.
+            if job.cancel.is_set() and self._stopping and self.keep_parts and job.resume:
+                return self._finish(job, CANCELLED, "stopped; partial file kept")
             self._discard(state)
+            job.resume = None
             return self._finish(job, *self._failure(e))
         finally:
             if state["path"] is not None:
@@ -618,6 +743,7 @@ class DownloadQueue(BaseQueue):
 
         path = state["path"]
         job.output = str(path)
+        job.resume = None
         self._finish(job, DONE, "saved")
         if self.on_saved:
             try:
@@ -706,14 +832,22 @@ class DownloadQueue(BaseQueue):
         except HTTPError as e:
             if e.code in RETRY_STATUS:
                 raise _Transient(f"HTTP {e.code} {e.reason}", _retry_after(e.headers)) from e
-            if e.code == 416 and have:  # range not satisfiable: start over
-                part.unlink(missing_ok=True)
-                raise _Transient("server refused to continue; starting over", 0) from e
-            raise
+            if e.code != 416 or not have:
+                raise
+            resp = None  # range not satisfiable
         except URLError as e:
             raise _Transient(f"cannot connect: {e.reason}") from e
         except (TimeoutError, ConnectionError, http.client.HTTPException) as e:
             raise _Transient(f"connection failed: {e}") from e
+        if resp is None or (have and resp.status == 206 and not _same_file(state["validator"], resp.headers)):
+            # Ask for all of it in the same attempt. Without the ``.part`` there is no Range: no loop.
+            if resp is not None:
+                resp.close()
+            part.unlink(missing_ok=True)
+            if state["restored"]:
+                why = "the server can't continue it" if resp is None else "the file changed on the server"
+                job.message = f"starting over: {why}"
+            return self._fetch(job, state, url, headers, given)
 
         with resp:
             if state["path"] is None:
@@ -728,12 +862,26 @@ class DownloadQueue(BaseQueue):
                 mode, job.done = "ab", have
                 # Total size: the range's "/total", or its last byte + 1 when the total is "*".
                 job.total = int(m.group(3)) if m.group(3) != "*" else int(m.group(2)) + 1
+                if state["restored"] and job.total:
+                    job.message = f"carrying on from {have * 100 // job.total}%"
             else:
-                mode, job.done, job.total = "wb", 0, length
-                etag = resp.headers.get("ETag", "")
+                if job.resume:
+                    job.resume = None
+                    self._emit(job)  # saved by the host before the file is overwritten
+                    if job.cancel.is_set():
+                        raise DownloadCancelled()
+                mode, job.done, job.total, state["unsafe"] = "wb", 0, length, False
+                etag, before = resp.headers.get("ETag", ""), state["validator"]
                 state["validator"] = (etag if etag and not etag.startswith("W/") else "") or resp.headers.get(
                     "Last-Modified"
                 )
+                if state["restored"] and have:
+                    changed = state["validator"] != before
+                    why = "the file changed on the server" if changed else "the server can't continue it"
+                    job.message = f"starting over: {why}"
+            state["restored"] = False  # said once; later attempts are ordinary retries
+            safe, safe_at = job.done, time.monotonic()
+            keeps = self.keep_parts and state["validator"]
             try:
                 with open(part, mode) as f:
                     while True:
@@ -744,11 +892,33 @@ class DownloadQueue(BaseQueue):
                             raise DownloadCancelled()
                         f.write(chunk)
                         job.done += len(chunk)
+                        if keeps and job.done != job.total and not state["unsafe"]:
+                            now = time.monotonic()
+                            if job.done - safe >= SAFE_BYTES or now - safe_at >= SAFE_SECONDS:
+                                self._safe_point(job, state, f)
+                                safe, safe_at = job.done, time.monotonic()
             except (TimeoutError, ConnectionError, http.client.HTTPException) as e:
                 raise _Transient(f"connection dropped after {job.done} bytes: {e}") from e
         if job.total and job.done != job.total:
             raise _Transient(f"connection closed after {job.done} of {job.total} bytes")
         self._move_into_place(job, state)
+
+    def _safe_point(self, job: Download, state: dict, f) -> None:
+        """Put what was written on the disk, then record how much that is."""
+        try:
+            f.flush()
+            os.fsync(f.fileno())
+        except OSError:
+            # The disk can't flush, or lost something. The system reports a lost write only once, so a
+            # later flush that succeeds would prove nothing.
+            state["unsafe"] = True
+            return
+        job.resume = {
+            "filename": state["part"].name[: -len(PART_SUFFIX)],
+            "size": job.done,
+            "validator": state["validator"],
+        }
+        self._emit(job)
 
     def _move_into_place(self, job: Download, state: dict) -> None:
         """Rename the finished ``.part`` to ``state["path"]`` without ever replacing an existing file.

@@ -42,6 +42,9 @@ class FileServer:
         self.files = files or {}
         self.requests: list[dict] = []
         self.counts: dict[str, int] = {}
+        self.etag, self.body = '"v1"', self.RESUME_BODY  # what the /resume paths send; change to test
+        self.if_range = True  # False: a server that sends a range whatever If-Range says
+        self.refuse_ranges = False  # True: 416 for any range
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -82,14 +85,18 @@ class FileServer:
                         self.send_error(500, "Broken")
                         return None
                     if parts[0] in ("resume", "noresume", "resumestar"):
-                        body = outer.RESUME_BODY
+                        body = outer.body
                         rng = re.match(r"bytes=(\d+)-$", self.headers.get("Range", ""))
                         resumes = parts[0] in ("resume", "resumestar")
-                        if resumes and rng and self.headers.get("If-Range") == '"v1"':
+                        if rng and outer.refuse_ranges:
+                            self.send_error(416)
+                            return None
+                        same = self.headers.get("If-Range") == outer.etag or not outer.if_range
+                        if resumes and rng and same:
                             start = int(rng.group(1))
                             star = parts[0] == "resumestar"
                             self.send_response(206)
-                            self.send_header("ETag", '"v1"')
+                            self.send_header("ETag", outer.etag)
                             total = "*" if star else str(len(body))
                             self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{total}")
                             if star:
@@ -100,7 +107,7 @@ class FileServer:
                             self.wfile.write(body[start:])
                             return None
                         self.send_response(200)
-                        self.send_header("ETag", '"v1"')
+                        self.send_header("ETag", outer.etag)
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         if n == 1:  # first request: cut off half way

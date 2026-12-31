@@ -11,7 +11,8 @@ from unittest import mock
 
 from helpers import FileServer
 
-from dlqueue.basequeue import CANCELLED, DONE, FAILED
+from dlqueue import download
+from dlqueue.basequeue import CANCELLED, DONE, FAILED, BaseQueue
 from dlqueue.download import Auth, DownloadQueue, Lane, TryLater, disposition_name, safe_name
 
 KEY = FileServer.KEY
@@ -404,6 +405,356 @@ class DownloadTests(unittest.TestCase):
         self.assertFalse(t.is_alive())
         self.assertEqual(job.state, CANCELLED)
         self.assertEqual(self.files(), [])
+
+
+class ResumeTests(unittest.TestCase):
+    """``keep_parts`` and ``add(resume=)``: carrying on in a new queue, as a host does after a restart."""
+
+    HALF = len(FileServer.RESUME_BODY) // 2  # where /resume cuts the first request off
+
+    setUp, tearDown, queue, files = (
+        DownloadTests.setUp,
+        DownloadTests.tearDown,
+        DownloadTests.queue,
+        DownloadTests.files,
+    )
+
+    def stopped(self, path="/resume/big.bin", **kw):
+        """A download stopped by a shutdown half way: what the host saved, and the job."""
+        kw.setdefault("keep_parts", True)
+        q = self.queue(retries=5, backoff=30, **kw)
+        with mock.patch.object(download, "SAFE_BYTES", 1024):
+            (job,), _ = q.add([self.server.base + path], self.dir)
+            deadline = time.time() + 10
+            while not job.message.startswith("retry") and time.time() < deadline:
+                time.sleep(0.02)
+        saved = job.resume
+        q.shutdown()
+        return saved, job
+
+    def carry_on(self, resume, path="/resume/big.bin", **kw):
+        q = self.queue(keep_parts=True, **kw)
+        (job,), _ = q.add([self.server.base + path], self.dir, resume=resume)
+        q.wait_idle()
+        return job
+
+    def part(self):
+        return self.dir / "big.bin.part"
+
+    def test_carries_on_after_a_shutdown(self):
+        saved, job = self.stopped()
+        self.assertEqual(saved, {"filename": "big.bin", "size": self.HALF, "validator": '"v1"'})
+        self.assertEqual((job.state, job.message), (CANCELLED, "stopped; partial file kept"))
+        self.assertEqual(self.files(), ["big.bin.part"])
+        self.assertNotIn("resume", job.to_dict())
+        messages = []
+        with mock.patch.object(
+            DownloadQueue, "_place", autospec=True, side_effect=DownloadQueue._place
+        ) as place:
+            place.side_effect = lambda part, path: (messages.append(new.message), part.rename(path))
+            q = self.queue(keep_parts=True)
+            q.set_paused(True)
+            (new,), _ = q.add([self.server.base + "/resume/big.bin"], self.dir, resume=saved)
+            q.set_paused(False)
+            q.wait_idle()
+        self.assertEqual((new.state, new.resume, messages), (DONE, None, ["carrying on from 50%"]))
+        self.assertEqual((self.dir / "big.bin").read_bytes(), FileServer.RESUME_BODY)
+        self.assertEqual(self.server.requests[-1]["headers"]["Range"], f"bytes={self.HALF}-")
+        self.assertEqual(len(self.server.requests), 2)
+        self.assertEqual(self.files(), ["big.bin"])
+
+    def test_what_follows_the_safe_point_is_never_used(self):
+        # A kill or a power cut: the file is longer than the safe size, and its end is damaged.
+        saved, _ = self.stopped()
+        with open(self.part(), "ab") as f:
+            f.write(b"\0" * 5000)
+        job = self.carry_on(saved)
+        self.assertEqual(job.state, DONE, job.message)
+        self.assertEqual((self.dir / "big.bin").read_bytes(), FileServer.RESUME_BODY)
+        self.assertEqual(self.server.requests[-1]["headers"]["Range"], f"bytes={self.HALF}-")
+
+    def test_starts_over_when_the_part_is_short_or_gone(self):
+        for size in (self.HALF - 1, None):
+            with self.subTest(size=size):
+                saved, _ = self.stopped()
+                if size is None:
+                    self.part().unlink()
+                else:
+                    with open(self.part(), "r+b") as f:
+                        f.truncate(size)
+                job = self.carry_on(saved)
+                self.assertEqual(job.state, DONE, job.message)
+                self.assertNotIn("Range", self.server.requests[-1]["headers"])
+                self.assertEqual((self.dir / "big.bin").read_bytes(), FileServer.RESUME_BODY)
+                self.assertEqual(self.files(), ["big.bin"])
+                (self.dir / "big.bin").unlink()
+                self.server.counts.clear()
+
+    def test_a_changed_file_starts_over_and_says_so(self):
+        saved, _ = self.stopped()
+        self.server.etag, self.server.body = '"v2"', b"new" * 90000
+        states = []  # (resume, size of the .part) at each change: what the host would save
+        q = self.queue(keep_parts=True)
+        q.on_change = lambda j: states.append(
+            (j.resume, self.part().stat().st_size if self.part().exists() else None)
+        )
+        with mock.patch.object(DownloadQueue, "_move_into_place", autospec=True) as move:
+            said = []
+            move.side_effect = lambda _q, j, state: said.append(j.message)
+            q.add([self.server.base + "/resume/big.bin"], self.dir, resume=saved)
+            q.wait_idle()
+        self.assertEqual(said, ["starting over: the file changed on the server"])
+        self.assertEqual(self.part().read_bytes(), self.server.body)
+        # Told before the first byte was overwritten.
+        self.assertIn((None, self.HALF), states)
+        self.assertLess(states.index((saved, self.HALF)), states.index((None, self.HALF)))
+
+    def test_a_server_without_ranges_starts_over(self):
+        saved, _ = self.stopped("/noresume/big.bin")
+        with mock.patch.object(DownloadQueue, "_move_into_place", autospec=True) as move:
+            said = []
+            move.side_effect = lambda _q, j, state: said.append(j.message)
+            self.carry_on(saved, "/noresume/big.bin")
+        self.assertEqual(said, ["starting over: the server can't continue it"])
+        self.assertEqual(self.part().read_bytes(), FileServer.RESUME_BODY)
+
+    def test_a_finished_file_with_the_name_is_left_alone(self):
+        saved, _ = self.stopped()
+        (self.dir / "big.bin").write_bytes(b"mine")
+        job = self.carry_on(saved)
+        self.assertEqual((job.state, job.filename), (DONE, "big (1).bin"))
+        self.assertEqual((self.dir / "big.bin").read_bytes(), b"mine")
+        self.assertEqual((self.dir / "big (1).bin").read_bytes(), FileServer.RESUME_BODY)
+        self.assertEqual(self.files(), ["big (1).bin", "big.bin"])
+
+    def test_a_waiting_download_holds_its_name_and_keeps_its_place(self):
+        saved, _ = self.stopped()
+        q = self.queue(keep_parts=True)
+        q.set_paused(True)
+        (job,), _ = q.add([self.server.base + "/resume/big.bin"], self.dir, resume=saved)
+        self.assertEqual((job.resume, job.to_dict()["name"]), (saved, "big.bin"))
+        self.assertEqual(q._reserve(self.dir, "big.bin").name, "big (1).bin")
+        q.shutdown()  # a second restart, before its turn came
+        self.assertEqual((job.resume, self.files()), (saved, ["big.bin.part"]))
+        again = self.carry_on(saved)
+        self.assertEqual(again.state, DONE, again.message)
+        self.assertEqual((self.dir / "big.bin").read_bytes(), FileServer.RESUME_BODY)
+
+    def test_cancelling_a_waiting_download_removes_its_part(self):
+        for how in ("cancel", "cancel_all"):
+            with self.subTest(how=how):
+                saved, _ = self.stopped()
+                q = self.queue(keep_parts=True)
+                q.set_paused(True)
+                (job,), _ = q.add([self.server.base + "/resume/big.bin"], self.dir, resume=saved)
+                q.cancel(job.id) if how == "cancel" else q.cancel_all()
+                self.assertEqual((job.state, job.resume, self.files()), (CANCELLED, None, []))
+                self.assertEqual(q._reserve(self.dir, "big.bin").name, "big.bin")  # released
+                self.server.counts.clear()
+
+    def test_cancelling_a_running_download_removes_its_part(self):
+        q = self.queue(retries=5, backoff=30, keep_parts=True)
+        with mock.patch.object(download, "SAFE_BYTES", 1024):
+            (job,), _ = q.add([self.server.base + "/resume/big.bin"], self.dir)
+            while not job.message.startswith("retry"):
+                time.sleep(0.02)
+        self.assertIsNotNone(job.resume)
+        q.cancel(job.id)
+        q.wait_idle()
+        self.assertEqual((job.state, job.resume, self.files()), (CANCELLED, None, []))
+
+    def test_a_failure_before_the_first_request_removes_its_part(self):
+        saved, _ = self.stopped()
+
+        def refuse(job):
+            raise ValueError("no key for this site")
+
+        q = self.queue(keep_parts=True, auth_for=refuse)
+        (job,), _ = q.add([self.server.base + "/resume/big.bin"], self.dir, auth_ref="auto", resume=saved)
+        q.wait_idle()
+        self.assertEqual((job.state, job.message, job.resume), (FAILED, "no key for this site", None))
+        self.assertEqual(self.files(), [])
+
+    def test_without_keep_parts_nothing_is_kept_or_flushed(self):
+        with mock.patch("dlqueue.download.os.fsync") as fsync:
+            saved, _ = self.stopped(keep_parts=False)
+        self.assertEqual((saved, self.files(), fsync.call_count), (None, [], 0))
+
+    def test_no_safe_point_without_proof_or_when_the_disk_cant_flush(self):
+        with mock.patch.object(download, "SAFE_BYTES", 1):
+            q = self.queue(keep_parts=True)
+            seen = []
+            q.on_change = lambda j: seen.append(j.resume)
+            q.add([self.server.base + "/files/a.bin"], self.dir)  # no ETag, no Last-Modified
+            q.wait_idle()
+            self.assertEqual(set(map(str, seen)), {"None"})
+        with mock.patch("dlqueue.download.os.fsync", side_effect=OSError(errno.EINVAL, "no")):
+            saved, _ = self.stopped()
+        self.assertIsNone(saved)
+        self.assertEqual(self.files(), ["a.bin"])  # nothing to continue, so the .part is removed
+
+    def test_a_server_that_ignores_if_range_never_mixes_two_versions(self):
+        saved, _ = self.stopped()
+        self.server.etag, self.server.if_range = '"v2"', False
+        self.server.body = b"\7" * len(FileServer.RESUME_BODY)  # the same size
+        job = self.carry_on(saved)
+        self.assertEqual(job.state, DONE, job.message)
+        self.assertTrue((self.dir / "big.bin").read_bytes() == self.server.body)
+
+    def test_how_a_206_shows_another_version(self):
+        date, later = "Thu, 31 Dec 2026 10:00:00 GMT", "Fri, 01 Jan 2027 10:00:00 GMT"
+        for validator, headers, same in (
+            ('"v1"', {"ETag": '"v1"', "Last-Modified": later}, True),
+            ('"v1"', {"ETag": '"v2"'}, False),
+            ('"v1"', {"ETag": 'W/"v1"'}, True),  # a proxy made it weak
+            ('"v1"', {"Last-Modified": date}, True),  # says nothing about the ETag
+            ("abc123", {"ETag": "abc123", "Last-Modified": date}, True),  # some servers leave out the quotes
+            ("abc123", {"ETag": "zzz"}, False),
+            (date, {"Last-Modified": date, "ETag": '"v1"'}, True),
+            (date, {"Last-Modified": later}, False),
+            (date, {}, True),
+        ):
+            with self.subTest(validator=validator, headers=headers):
+                self.assertEqual(download._same_file(validator, headers), same)
+
+    def test_cancel_all_goes_on_past_a_file_it_cant_remove(self):
+        saved, _ = self.stopped()
+        other = self.dir / "other"
+        other.mkdir()
+        (other / "big.bin.part").write_bytes(self.part().read_bytes())
+        q = self.queue(keep_parts=True)
+        q.set_paused(True)
+        url = self.server.base + "/resume/big.bin"
+        (stuck,), _ = q.add([url], self.dir, resume=saved)
+        q.add([url], other, resume=saved)
+        real = Path.unlink
+
+        def unlink(path, **kw):
+            if path == self.part():
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return real(path, **kw)
+
+        with mock.patch.object(Path, "unlink", unlink):
+            self.assertEqual(q.cancel_all(), 2)
+        self.assertEqual((list(other.iterdir()), q._reserved), ([], set()))
+        self.assertEqual(stuck.message, "cancelled; its partial file couldn't be removed: Permission denied")
+
+    def test_clearing_during_cancel_all_leaves_no_part(self):
+        saved, _ = self.stopped()
+        q = self.queue(keep_parts=True)
+        q.set_paused(True)
+        q.add([self.server.base + "/resume/big.bin"], self.dir, resume=saved)
+        q.on_change = lambda j: q.clear_finished()
+        q.cancel_all()
+        self.assertEqual((q.jobs(), self.files(), q._reserved), ([], [], set()))
+
+    def test_a_refused_range_starts_over_without_retries(self):
+        saved, _ = self.stopped()
+        self.server.refuse_ranges = True
+        job = self.carry_on(saved)  # retries=0
+        self.assertEqual((job.state, job.attempts), (DONE, 1), job.message)
+        self.assertEqual((self.dir / "big.bin").read_bytes(), FileServer.RESUME_BODY)
+
+    def test_no_safe_point_after_a_failed_flush(self):
+        # The system reports a lost write once: the flush after it succeeds and proves nothing.
+        self.server.body = b"x" * (4 * download.CHUNK)
+        self.server.counts["/resume/big.bin"] = 1
+        sizes = []
+        q = self.queue(keep_parts=True)
+        q.on_change = lambda j: sizes.append(j.resume and j.resume["size"])
+        flushes = [None, OSError(errno.EIO, "lost"), None, None]
+        with (
+            mock.patch.object(download, "SAFE_BYTES", 1),
+            mock.patch("dlqueue.download.os.fsync", side_effect=flushes),
+        ):
+            q.add([self.server.base + "/resume/big.bin"], self.dir)
+            q.wait_idle()
+        self.assertEqual({x for x in sizes if x}, {download.CHUNK})
+
+    def test_a_download_that_fails_during_the_shutdown_keeps_its_part(self):
+        saved, _ = self.stopped()
+        reading, stopping = threading.Event(), threading.Event()
+
+        def take(q, job, n):  # the last attempt's read fails while harbor is stopping
+            reading.set()
+            stopping.wait(10)
+            job.cancel.wait(10)
+            raise TimeoutError("timed out")
+
+        q = self.queue(keep_parts=True)
+        with mock.patch.object(DownloadQueue, "_take", take):
+            (job,), _ = q.add([self.server.base + "/resume/big.bin"], self.dir, resume=saved)
+            self.assertTrue(reading.wait(10))
+            stopping.set()
+            q.shutdown()
+        self.assertEqual((job.resume, self.files()), (saved, ["big.bin.part"]))
+
+    def test_two_cancels_remove_the_part_once(self):
+        saved, _ = self.stopped()
+        q = self.queue(keep_parts=True)
+        q.set_paused(True)
+        (job,), _ = q.add([self.server.base + "/resume/big.bin"], self.dir, resume=saved)
+        released = []
+        with mock.patch.object(q, "_release", side_effect=released.append):
+            # The second cancel arrives while the first is removing the file.
+            real = Path.unlink
+
+            def unlink(path, **kw):
+                if not released and not nested:
+                    nested.append(1)
+                    q.cancel_all()
+                return real(path, **kw)
+
+            nested = []
+            with mock.patch.object(Path, "unlink", unlink):
+                q.cancel(job.id)
+        self.assertEqual((released, self.files()), ([self.dir / "big.bin"], []))
+
+    def test_cancel_all_covers_a_download_added_meanwhile(self):
+        saved, _ = self.stopped()
+        q = self.queue(keep_parts=True)
+        q.set_paused(True)
+        real = BaseQueue.cancel_all
+
+        def late(queue):
+            q.add([self.server.base + "/resume/big.bin"], self.dir, resume=saved)
+            return real(queue)
+
+        with mock.patch.object(BaseQueue, "cancel_all", late):
+            self.assertEqual(q.cancel_all(), 1)
+        self.assertEqual((self.files(), q._reserved), ([], set()))
+
+    def test_a_safe_point_by_time_on_a_slow_download(self):
+        q = self.queue(keep_parts=True)
+        with mock.patch.object(download, "SAFE_SECONDS", 0.0):
+            self.server.body = b"x" * (3 * download.CHUNK)
+            self.server.counts["/resume/big.bin"] = 1  # send it all at once
+            sizes = []
+            q.on_change = lambda j: sizes.append(j.resume and j.resume["size"])
+            q.add([self.server.base + "/resume/big.bin"], self.dir)
+            q.wait_idle()
+        self.assertEqual([x for x in sizes if x], [download.CHUNK, 2 * download.CHUNK])  # not at the end
+
+    def test_a_bad_resume_is_refused(self):
+        q = self.queue(keep_parts=True)
+        good = {"filename": "a.bin", "size": 5, "validator": '"v1"'}
+        for bad in (
+            {},
+            good | {"filename": "../a.bin"},
+            good | {"filename": "/etc/x"},
+            good | {"filename": "a\\b"},
+            good | {"filename": ".."},
+            good | {"filename": None},
+            good | {"size": 0},
+            good | {"size": "5"},
+            good | {"validator": ""},
+            good | {"validator": "a\r\nX: y"},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                q.add([self.server.base + "/files/a.bin"], self.dir, resume=bad)
+        with self.assertRaises(ValueError):
+            q.add([self.server.base + "/files/a", self.server.base + "/files/b"], self.dir, resume=good)
+        self.assertEqual(q.jobs(), [])
 
 
 class SpeedAndHoursTests(unittest.TestCase):

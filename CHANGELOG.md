@@ -2,6 +2,12 @@
 
 Each release has a `## <version>` section. The release pipeline publishes that section as the GitHub release notes, and refuses to release a version without one.
 
+## 0.8.0
+
+- **For hosts that save their jobs: carrying on after a restart.** With `DownloadQueue(keep_parts=True)`, a running download gets a safe point every 64 MB or every minute (`job.resume`: its file name, proof and the size that is surely on the disk), and `shutdown` keeps its `.part`. `add(..., resume=)` continues from there in a new process, also after a kill or a power cut: what follows the safe point is cut off and fetched again, and a file that changed on the server starts over. Off by default: `dl-queue` itself still leaves nothing behind.
+- A server that sends the rest of a changed file although it was asked not to (it ignores `If-Range`) no longer gives a file mixed from two versions, when its answer names the version: the download starts over.
+- A server that refuses to continue a download (HTTP 416) is asked for the whole file at once, without using up a retry.
+
 ## 0.7.2
 
 - **New colours**, the same as harbor's: navy text on a cool grey, a deeper blue for buttons and links, and a dark theme in the same blues. Text has a contrast of at least 4.5:1 in both, hint text inside fields included.
