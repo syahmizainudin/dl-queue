@@ -20,12 +20,13 @@ Rules (see AGENTS.md):
 
 from __future__ import annotations
 
+import errno
 import http.client
 import os
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from urllib.error import HTTPError, URLError
@@ -33,7 +34,7 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 from email.message import Message
 from urllib.request import Request, urlopen
 
-from . import __version__
+from . import __version__, space
 from .basequeue import ACTIVE, CANCELLED, DONE, FAILED, QUEUED, BaseQueue
 from .paths import PART_SUFFIX, normalize_path
 
@@ -63,6 +64,10 @@ class _Transient(Exception):
         super().__init__(reason)
         self.reason = reason
         self.retry_after = retry_after
+
+
+class _NoRoom(Exception):
+    """The file doesn't fit on its drive now. Not a failure: the download waits (``_put_back``)."""
 
 
 TryLater = _Transient  # what a host's ``url_for`` raises when a later attempt may work
@@ -164,6 +169,8 @@ class Download:
     started_at: float | None = None
     finished_at: float | None = None
     cancel: threading.Event = field(default_factory=threading.Event, repr=False)
+    # Held for space after the server gave the size: it isn't asked again before this time.
+    _ask_after: float = field(init=False, repr=False, compare=False, default=0.0)
     # Display name until the file is named; the URL doesn't change, so work it out once.
     _url_name: str = field(init=False, repr=False, compare=False, default="")
 
@@ -171,7 +178,8 @@ class Download:
         self._url_name = safe_name(urlsplit(self.url).path) or self.url
 
     def to_dict(self) -> dict:
-        d = {k: v for k, v in self.__dict__.items() if k not in ("auth", "cancel", "resume", "_url_name")}
+        hidden = ("auth", "cancel", "resume", "_ask_after", "_url_name")
+        d = {k: v for k, v in self.__dict__.items() if k not in hidden}
         d["auth_mode"] = self.auth.mode  # the key itself is never exposed
         d["name"] = self.filename or self._url_name
         return d
@@ -328,6 +336,8 @@ class DownloadQueue(BaseQueue):
         auth_for: Callable[[Download], Auth | None] | None = None,
         url_for: Callable[[Download], str | None] | None = None,
         keep_parts: bool = False,
+        min_free: int = 0,
+        space_also: Iterable[str | Path] = (),
     ):
         """``check_after`` validates/normalizes ``after`` when jobs are added (raise ValueError).
 
@@ -361,6 +371,11 @@ class DownloadQueue(BaseQueue):
         or ``SAFE_SECONDS``, each announced through ``on_change``, and ``shutdown`` keeps the
         ``.part`` of a download that has one. Before such a ``.part`` is overwritten, ``resume`` is
         set to None and announced: a host must have saved that when its ``on_change`` returns.
+
+        ``min_free``: bytes to keep free on the drive a download goes to, and on the drives of the
+        ``space_also`` folders (0: off; ``set_min_free`` changes it). Without that room a download
+        stays queued, and starts when there is room again; one whose size turns out not to fit goes
+        back to waiting before anything is written. A drive that can't be asked holds nothing back.
         """
         super().__init__(workers, on_change)
         if retries < 0 or backoff < 0:
@@ -381,6 +396,10 @@ class DownloadQueue(BaseQueue):
         self.auth_for = auth_for
         self.url_for = url_for
         self.keep_parts = bool(keep_parts)
+        self.min_free = 0
+        self.space_also = tuple(str(f) for f in space_also)
+        self._space = space.Space(self._wake)
+        self.set_min_free(min_free)
         self._started = False
         self._worker_threads = 0
         if lanes:
@@ -400,19 +419,131 @@ class DownloadQueue(BaseQueue):
             self._started = True
             self._worker_threads = self.workers
             self._grow()
-        # Workers sleep until something changes; with hours, wake them when a window may open.
+        # Workers sleep until something changes: wake them when a window of hours may open, and ask
+        # the drives how much is free.
         t = threading.Thread(target=self._clock, name=f"{self.thread_prefix}-clock", daemon=True)
         t.start()
         self._threads.append(t)
         return self
 
     def _clock(self) -> None:
+        ask_at = 0.0
         with self._cond:
             while not self._stopping:
-                self._cond.wait(30)
+                guard = self.min_free and self._pending
+                self._cond.wait(min(30, max(0, ask_at - time.monotonic())) if guard else 30)
+                if self.min_free and self._pending and time.monotonic() >= ask_at:
+                    ask_at = time.monotonic() + space.CHECK_EVERY
+                    active = {j.dest_dir for j in self._jobs.values() if j.state in ACTIVE}
+                    self._space.ask(active.union(self.space_also))
+                    self._cond.notify_all()  # an answer may have expired: a silent drive wakes no one
                 has_hours = self.hours is not None or any(x.hours is not None for x in self._lanes.values())
                 if has_hours and self._pending:
                     self._cond.notify_all()
+
+    def _wake(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
+
+    # ------------------------------------------------------------ free space
+    def set_min_free(self, size: int) -> None:
+        """Change ``min_free``, live. Less, or 0, lets held downloads start at once."""
+        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+            raise ValueError("the space to keep free must be 0 or more bytes")
+        with self._cond:
+            self.min_free = size
+            self._cond.notify_all()
+
+    def _to_come(self) -> dict[str, int]:
+        """What the running downloads still have to write, per folder. Call with the lock held."""
+        out: dict[str, int] = {}
+        for j in self._jobs.values():
+            if j.state == "running":
+                out[j.dest_dir] = out.get(j.dest_dir, 0) + max(0, j.total - j.done)
+        return out
+
+    def _short_drive(self, job: Download, to_come: dict[str, int]) -> space.Drive | None:
+        """The first drive without room for ``job``, or None. ``to_come``: ``_to_come``, without
+        ``job``. The one place that decides, for a queued download and for one just answered. Call
+        with the lock held."""
+        if not self.min_free:
+            return None
+        need = max(0, job.total - job.done)  # 0 until the server has told the size
+        also = [d for d in map(self._space.drive, self.space_also) if d]
+        own = self._space.drive(job.dest_dir)
+        if own and all(d.device != own.device for d in also):
+            others = 0
+            for folder, left in to_come.items():
+                drive = self._space.drive(folder)
+                others += left if drive and drive.device == own.device else 0
+            if own.free - self._space.since(own)[0] - others - need < self.min_free:
+                return own
+        # A drive named in ``space_also`` may hold the other drives (a virtual disk): count them all.
+        others = sum(to_come.values())
+        return next(
+            (d for d in also if d.free - self._space.since(d)[1] - others - need < self.min_free), None
+        )
+
+    def _claim_space(self, job: Download, have: int, total: int) -> None:
+        """The server has answered: ``total`` bytes (0: it didn't say), ``have`` of them on the disk.
+        Take that much room, or raise _NoRoom."""
+        if not self.min_free:
+            return
+        with self._cond:  # the others' folders too, or it isn't known which of them share this drive
+            running = {j.dest_dir for j in self._jobs.values() if j.state == "running"}
+        self._space.ask(running.union(self.space_also), wait=space.ANSWER_WAIT, stop=job.cancel)
+        if job.cancel.is_set():
+            raise DownloadCancelled()
+        with self._cond:  # looked at and taken in one step: two answers at once can't share the room
+            job.done = job.total = 0
+            to_come = self._to_come()
+            job.done, job.total = have, total
+            if self._short_drive(job, to_come):
+                raise _NoRoom
+
+    def _put_back(self, job: Download) -> bool:
+        """Queue a running download again, in its old place, with its ``.part`` and name if it has a
+        safe point. False when it was cancelled, or the queue stopped, meanwhile."""
+        with self._cond:
+            if job.cancel.is_set() or self._stopping:
+                job.cancel.set()
+                return False
+            job.state, job.message, job.started_at, job.attempts = QUEUED, "", None, 0
+            # Free space goes up and down (other programs, a virtual disk that grows late): don't ask
+            # the server again at every change.
+            job._ask_after = time.monotonic() + space.CHECK_EVERY
+            later = (n for n, i in enumerate(self._pending) if self._jobs[i].added_at > job.added_at)
+            self._pending.insert(next(later, len(self._pending)), job.id)
+            self._cond.notify_all()
+        return True
+
+    def low_space(self) -> dict[int, tuple[space.Drive, bool]]:
+        """The queued downloads held for space, by id: the drive that is short, and whether it is the
+        one the download goes to. Only from answers the drives already gave."""
+        with self._cond:
+            return self._low_space()
+
+    def _low_space(self) -> dict[int, tuple[space.Drive, bool]]:
+        out = {}
+        if self.min_free:
+            to_come = self._to_come()
+            for jid in self._pending:
+                job = self._jobs[jid]
+                if short := self._short_drive(job, to_come):
+                    own = self._space.drive(job.dest_dir)
+                    out[jid] = (short, bool(own) and own.device == short.device)
+        return out
+
+    def snapshot(self) -> list[dict]:
+        """Every download as a dict. ``waiting``: "space" when its own drive is short, "space-also"
+        when another one is, "" otherwise."""
+        with self._cond:
+            low = self._low_space()
+            out = []
+            for j in self._jobs.values():
+                own = low[j.id][1] if j.id in low else None
+                out.append(j.to_dict() | {"waiting": {None: "", True: "space", False: "space-also"}[own]})
+            return out
 
     # ------------------------------------------------------------ lanes
     def set_lanes(self, lanes: list[Lane]) -> None:
@@ -491,9 +622,9 @@ class DownloadQueue(BaseQueue):
             return out
 
     def _next_runnable(self):
-        """First pending job whose lane has a free slot, isn't paused and is inside its hours; with
-        ``fair``, the one whose site has the fewest running downloads in its lane. Call with the lock
-        held."""
+        """First pending job whose lane has a free slot, isn't paused and is inside its hours, and whose
+        drive has room; with ``fair``, the one whose site has the fewest running downloads in its lane.
+        Call with the lock held."""
         running: dict[str, int] = {}
         per_site: dict[tuple[str, str], int] = {}
         busy = set()
@@ -507,6 +638,7 @@ class DownloadQueue(BaseQueue):
                 busy.add(self._busy_key(j))
         busy.discard(None)
         best, best_load = None, None
+        to_come = self._to_come() if self.min_free else {}
         for jid in self._pending:
             job = self._jobs[jid]
             lane = self._lane(job)
@@ -517,6 +649,8 @@ class DownloadQueue(BaseQueue):
                 or (lane and lane.name in self._lanes_paused)
                 or not in_hours(hours)
                 or self._busy_key(job) in busy
+                or (self.min_free and job._ask_after > time.monotonic())
+                or self._short_drive(job, to_come)
             ):
                 continue
             if not self.fair:
@@ -635,7 +769,7 @@ class DownloadQueue(BaseQueue):
             self._drop_waiting(self.jobs())
 
     def _drop_waiting(self, jobs: list[Download]) -> None:
-        """Remove the ``.part`` of each job that was cancelled before it ran. One that ran removes
+        """Remove the ``.part`` of each job that was cancelled while it waited. One that ran removes
         its own (``_run``)."""
         for job in jobs:
             with self._cond:  # taken once, or a second cancel could remove a later download's file
@@ -711,12 +845,17 @@ class DownloadQueue(BaseQueue):
             path = Path(job.dest_dir) / name
             state.update(path=path, part=path.with_name(name + PART_SUFFIX), name=name, restored=True)
             state["validator"] = job.resume["validator"]
+        waits = False
         try:
             while True:
                 job.attempts += 1
                 try:
                     self._attempt(job, state)
                     break
+                except _NoRoom:
+                    if waits := self._put_back(job):
+                        return
+                    raise DownloadCancelled() from None
                 except _Transient as e:
                     if job.attempts > self.retries:
                         tries = f" (gave up after {job.attempts} attempts)" if self.retries else ""
@@ -738,7 +877,7 @@ class DownloadQueue(BaseQueue):
             job.resume = None
             return self._finish(job, *self._failure(e))
         finally:
-            if state["path"] is not None:
+            if state["path"] is not None and not waits:  # one that waits still has its ``.part``
                 self._release(state["path"])
 
         path = state["path"]
@@ -760,6 +899,8 @@ class DownloadQueue(BaseQueue):
             return FAILED, f"HTTP {e.code} {e.reason}"
         if isinstance(e, DownloadError):
             return FAILED, str(e)
+        if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
+            return FAILED, "the disk is full"
         return FAILED, f"{type(e).__name__}: {e}"
 
     @staticmethod
@@ -850,18 +991,25 @@ class DownloadQueue(BaseQueue):
             return self._fetch(job, state, url, headers, given)
 
         with resp:
+            length = int(resp.headers.get("Content-Length") or 0)
+            m = re.match(r"bytes (\d+)-(\d+)/(\d+|\*)", resp.headers.get("Content-Range", ""))
+            continues = have and resp.status == 206 and m and int(m.group(1)) == have
+            if continues:
+                # Total size: the range's "/total", or its last byte + 1 when the total is "*".
+                length = int(m.group(3)) if m.group(3) != "*" else int(m.group(2)) + 1
+            if state["path"] is None or state["restored"]:
+                # Once, before a name is picked, a safe point given up or anything written: a download
+                # that waits for space has no file, or the ``.part`` it came with.
+                on_disk = part.stat().st_size if part is not None and part.exists() else 0
+                self._claim_space(job, on_disk, length)
             if state["path"] is None:
                 state["name"] = self._pick_name(job, resp, given)
                 path = self._reserve(Path(job.dest_dir), state["name"])
                 state["path"] = path
                 state["part"] = part = path.with_name(path.name + PART_SUFFIX)
                 job.filename = path.name
-            length = int(resp.headers.get("Content-Length") or 0)
-            m = re.match(r"bytes (\d+)-(\d+)/(\d+|\*)", resp.headers.get("Content-Range", ""))
-            if have and resp.status == 206 and m and int(m.group(1)) == have:
-                mode, job.done = "ab", have
-                # Total size: the range's "/total", or its last byte + 1 when the total is "*".
-                job.total = int(m.group(3)) if m.group(3) != "*" else int(m.group(2)) + 1
+            if continues:
+                mode, job.done, job.total = "ab", have, length
                 if state["restored"] and job.total:
                     job.message = f"carrying on from {have * 100 // job.total}%"
             else:
@@ -891,6 +1039,7 @@ class DownloadQueue(BaseQueue):
                         if job.cancel.is_set() or not self._take(job, len(chunk)):
                             raise DownloadCancelled()
                         f.write(chunk)
+                        self._space.wrote(job.dest_dir, len(chunk))
                         job.done += len(chunk)
                         if keeps and job.done != job.total and not state["unsafe"]:
                             now = time.monotonic()

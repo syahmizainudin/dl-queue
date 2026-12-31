@@ -208,6 +208,7 @@ class WebTests(TmpDir):
                 "download_hours": None,
                 "download_waiting": False,
                 "download_lanes": [],
+                "download_low_space": None,
             },
         )
 

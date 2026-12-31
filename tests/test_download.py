@@ -11,8 +11,8 @@ from unittest import mock
 
 from helpers import FileServer
 
-from dlqueue import download
-from dlqueue.basequeue import CANCELLED, DONE, FAILED, BaseQueue
+from dlqueue import download, space
+from dlqueue.basequeue import CANCELLED, DONE, FAILED, QUEUED, BaseQueue
 from dlqueue.download import Auth, DownloadQueue, Lane, TryLater, disposition_name, safe_name
 
 KEY = FileServer.KEY
@@ -755,6 +755,446 @@ class ResumeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             q.add([self.server.base + "/files/a", self.server.base + "/files/b"], self.dir, resume=good)
         self.assertEqual(q.jobs(), [])
+
+
+class MinFreeTests(unittest.TestCase):
+    """``min_free``: downloads wait while a drive is short. The drives are made up: ``self.free`` is what
+    each folder's drive answers, as (drive number, free bytes), an exception, or an Event to hang on."""
+
+    SIZE = len(FileServer.RESUME_BODY)
+    HALF = SIZE // 2
+
+    queue, files, part = DownloadTests.queue, DownloadTests.files, ResumeTests.part
+    stopped = ResumeTests.stopped
+
+    def setUp(self):
+        DownloadTests.setUp(self)
+        self.free = {str(self.dir): (1, 10**9)}
+        self.asked = []
+        self.server.files |= dict.fromkeys(("big.bin", "one.bin", "two.bin"), FileServer.RESUME_BODY)
+        for name, value in (
+            ("look", self.look),
+            ("CHECK_EVERY", 0.1),
+            ("ANSWER_WAIT", 0.5),
+            ("EXPIRES", 0.6),
+        ):
+            patch = mock.patch.object(space, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    tearDown = DownloadTests.tearDown
+
+    def look(self, folder):
+        self.asked.append(folder)
+        answer = self.free[folder]
+        if isinstance(answer, threading.Event):
+            answer.wait(30)
+            raise OSError("gone")
+        if isinstance(answer, Exception):
+            raise answer
+        return space.Drive(answer[0], f"/drive{answer[0]}", answer[1])
+
+    def set_free(self, free, folder=None):
+        self.free[str(folder or self.dir)] = (self.free[str(folder or self.dir)][0], free)
+
+    def add(self, q, *paths, dest=None, **kw):
+        return q.add([self.server.base + p for p in paths], dest or self.dir, **kw)[0]
+
+    def until(self, check, what="it"):
+        deadline = time.time() + 10
+        while not check():
+            self.assertLess(time.time(), deadline, f"{what} never happened")
+            time.sleep(0.01)
+
+    def waits(self, q, job):
+        self.until(lambda: job.state == QUEUED and job.id in q.low_space(), "waiting for space")
+
+    def test_waits_for_room_then_starts_by_itself(self):
+        self.set_free(500)
+        q = self.queue(min_free=1000)
+        jobs = self.add(q, *(f"/files/{n}.bin" for n in range(6)))
+        self.until(lambda: len(q.low_space()) == 6)
+        time.sleep(0.3)
+        self.assertLessEqual(len(self.server.requests), 2 * q.workers)  # not one for each in the queue
+        self.assertEqual({d["waiting"] for d in q.snapshot()}, {"space"})
+        self.assertEqual({j.message for j in jobs}, {""})
+        self.assertEqual(self.files(), [])
+        self.set_free(10**9)
+        q.wait_idle()
+        self.assertEqual({(j.state, j.attempts) for j in jobs}, {(DONE, 1)})
+        self.assertEqual({d["waiting"] for d in q.snapshot()}, {""})
+
+    def test_off_by_default_and_never_asks(self):
+        self.set_free(0)
+        q = self.queue()
+        (job,) = self.add(q, "/files/a.bin")
+        q.wait_idle()
+        self.assertEqual((job.state, self.asked), (DONE, []))
+
+    def test_one_that_does_not_fit_waits_and_a_smaller_one_passes(self):
+        self.set_free(1000 + self.SIZE - 1)
+        q = self.queue(workers=1, min_free=1000)
+        big, small = self.add(q, "/files/big.bin", "/files/small.bin")
+        self.until(lambda: small.state == DONE)
+        self.waits(q, big)
+        self.assertEqual(
+            (big.filename, big.total, big.done, big.attempts, big.started_at), (None, self.SIZE, 0, 0, None)
+        )
+        self.assertEqual(self.files(), ["small.bin"])
+        self.set_free(1000 + self.SIZE)
+        q.wait_idle()
+        self.assertEqual((big.state, self.files()), (DONE, ["big.bin", "small.bin"]))
+
+    def test_the_server_is_not_asked_again_and_again(self):
+        self.set_free(1000 + self.SIZE - 1)
+        q = self.queue(min_free=1000)
+        (big,) = self.add(q, "/files/big.bin")
+        self.waits(q, big)
+        time.sleep(0.5)
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_keeps_its_place_in_the_queue(self):
+        self.set_free(10)
+        q = self.queue(workers=1, min_free=1000)
+        jobs = self.add(q, *(f"/files/{n}.bin" for n in range(4)))
+        self.until(lambda: len(q.low_space()) == 4)
+        self.assertEqual(list(q._pending), [j.id for j in jobs])
+
+    def held(self, **kw):
+        """A download carried on from half way that has to wait."""
+        saved, _ = self.stopped()
+        self.server.requests.clear()
+        self.set_free(1000 + self.HALF - 1)
+        q = self.queue(keep_parts=True, min_free=1000, **kw)
+        (job,) = self.add(q, "/resume/big.bin", resume=saved)
+        self.waits(q, job)
+        return q, job, saved
+
+    def test_a_carried_on_download_keeps_its_part_while_it_waits(self):
+        q, job, saved = self.held()
+        self.assertEqual((job.resume, job.done, job.total), (saved, self.HALF, self.SIZE))
+        self.assertEqual((self.part().stat().st_size, job.filename), (self.HALF, "big.bin"))
+        self.server.files["big.bin"] = b"small"
+        (other,) = self.add(q, "/files/big.bin")  # its name stays taken
+        self.until(lambda: other.state == DONE)
+        self.assertEqual(other.filename, "big (1).bin")
+        self.set_free(1000 + self.HALF)  # only what is left has to fit
+        q.wait_idle()
+        self.assertEqual((job.state, (self.dir / "big.bin").read_bytes()), (DONE, FileServer.RESUME_BODY))
+        self.assertEqual(
+            {r["headers"].get("Range") for r in self.server.requests if "resume" in r["path"]},
+            {f"bytes={self.HALF}-"},
+        )
+
+    def test_cancelled_while_it_waits(self):
+        for cancel in (lambda q, j: q.cancel(j.id), lambda q, j: q.cancel_all()):
+            q, job, _ = self.held()
+            cancel(q, job)
+            self.assertEqual((job.state, self.files(), q._reserved), (CANCELLED, [], set()))
+            q.shutdown()
+            self.server.counts.clear()
+
+    def test_a_shutdown_while_it_waits_keeps_the_part(self):
+        q, job, saved = self.held()
+        q.shutdown()
+        self.assertEqual((job.resume, self.files()), (saved, ["big.bin.part"]))
+
+    def changed_file(self, etag, **server):
+        saved, _ = self.stopped()
+        self.server.etag = etag
+        for k, v in server.items():
+            setattr(self.server, k, v)
+        self.set_free(1000 + self.SIZE - 1)
+        q = self.queue(keep_parts=True, min_free=1000)
+        (job,) = self.add(q, "/resume/big.bin", resume=saved)
+        self.waits(q, job)
+        self.assertEqual((job.done, job.message, self.files()), (0, "", []))
+        self.set_free(1000 + 100)
+        self.server.files["big.bin"] = b"small"
+        (other,) = self.add(q, "/files/big.bin")
+        self.until(lambda: other.state == DONE)
+        self.assertEqual(other.filename, "big (1).bin")
+        self.set_free(10**9)
+        q.wait_idle()
+        self.assertEqual((job.state, (self.dir / "big.bin").read_bytes()), (DONE, FileServer.RESUME_BODY))
+
+    def test_a_part_the_server_refuses_to_continue_keeps_its_name(self):
+        self.changed_file('"v1"', refuse_ranges=True)
+
+    def test_a_changed_file_that_has_to_wait_keeps_its_name(self):
+        self.changed_file('"v2"', if_range=False)
+
+    def while_asked(self, act):
+        """A carried-on download that doesn't fit, with ``act(q, job)`` done while its drive is asked."""
+        saved, _ = self.stopped()
+        self.set_free(10**9)
+        q = self.queue(keep_parts=True, min_free=1000)
+        q.set_paused(True)
+        ask = q._space.ask
+
+        def asked(folders, wait=0, stop=None):
+            ask(folders, wait)
+            if wait:
+                self.set_free(10)
+                ask(folders, wait)
+                act(q, job)
+
+        with mock.patch.object(q._space, "ask", asked):
+            (job,) = self.add(q, "/resume/big.bin", resume=saved)
+            q.set_paused(False)
+            q.wait_idle()
+        self.assertEqual(job.state, CANCELLED)
+        return saved, job
+
+    def test_cancelled_while_the_drive_is_asked(self):
+        _, job = self.while_asked(lambda q, job: q.cancel(job.id))
+        self.assertEqual((job.resume, self.files()), (None, []))
+
+    def test_stopped_while_the_drive_is_asked(self):
+        def stop(q, job):
+            threading.Thread(target=q.shutdown).start()
+            self.until(job.cancel.is_set)
+
+        saved, job = self.while_asked(stop)
+        self.assertEqual((job.resume, job.message), (saved, "stopped; partial file kept"))
+        self.assertEqual(self.files(), ["big.bin.part"])
+
+    def test_two_answers_at_once_share_the_room(self):
+        self.set_free(1000 + 2 * self.SIZE - 1)
+        both, claim = threading.Barrier(2), DownloadQueue._claim_space
+
+        def together(q, job, *a):
+            if job.attempts == 1 and not both.broken:
+                try:
+                    both.wait(3)
+                except threading.BrokenBarrierError:
+                    pass
+            claim(q, job, *a)
+
+        gate = threading.Event()
+        with (
+            mock.patch.object(DownloadQueue, "_claim_space", together),
+            mock.patch.object(DownloadQueue, "_take", lambda *a: gate.wait(10)),
+        ):
+            q = self.queue(workers=2, min_free=1000)
+            jobs = self.add(q, "/files/one.bin", "/files/two.bin")
+            self.until(
+                lambda: len(q.low_space()) == 1 and sorted(j.state for j in jobs) == ["queued", "running"]
+            )
+            both.abort()
+            gate.set()
+            self.set_free(10**9)
+            q.wait_idle()
+        self.assertEqual({j.state for j in jobs}, {DONE})
+
+    def test_another_drive_that_is_short(self):
+        also = self.dir / "also"
+        also.mkdir()
+        self.free[str(also)] = (2, 500)
+        q = self.queue(min_free=1000, space_also=[also])
+        (job,) = self.add(q, "/files/a.bin")
+        self.waits(q, job)
+        self.assertEqual(q.snapshot()[0]["waiting"], "space-also")
+        self.assertEqual(q.low_space()[job.id][0].mount, "/drive2")
+        self.set_free(5000, also)
+        q.wait_idle()
+        self.assertEqual(job.state, DONE)
+
+    def beside_a_running_one(self, *space_also, min_free=1000, drive=3):
+        """A second download while one of the same size runs into a folder on another drive."""
+        other = self.dir / "other"
+        other.mkdir()
+        self.free[str(other)] = (drive, 10**9 if drive == 3 else 1000 + self.SIZE)
+        self.set_free(1000 + self.SIZE)
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+        with mock.patch.object(DownloadQueue, "_take", lambda *a: gate.wait(10)):
+            q = self.queue(workers=3, min_free=min_free, space_also=space_also)
+            (first,) = self.add(q, "/files/one.bin", dest=other)
+            self.until(lambda: first.filename)
+            (second,) = self.add(q, "/files/two.bin")
+            yield q, second
+            gate.set()
+            q.wait_idle()
+        self.assertEqual((first.state, second.state), (DONE, DONE))
+
+    def test_a_running_download_on_another_drive_takes_no_room(self):
+        for _, second in self.beside_a_running_one():
+            self.until(lambda: second.filename)  # noqa: B023 - run once
+
+    def test_a_limit_set_while_two_run_counts_both(self):
+        for q, _ in self.beside_a_running_one(min_free=0, drive=1):
+            room = (1, 1000 + 3 * self.SIZE - 1)  # one byte short, and only if both are counted
+            self.free[str(self.dir / "other")] = self.free[str(self.dir)] = room
+            self.until(lambda: sum(j.total for j in q.jobs()) == 2 * self.SIZE)  # noqa: B023 - run once
+            q.set_min_free(1000)
+            (third,) = self.add(q, "/files/big.bin")
+            self.waits(q, third)
+            self.free[str(self.dir / "other")] = self.free[str(self.dir)] = (1, 10**9)
+
+    def test_every_running_download_counts_for_the_extra_drive(self):
+        also = self.dir / "also"
+        also.mkdir()
+        self.free[str(also)] = (2, 1000 + self.SIZE)
+        for q, second in self.beside_a_running_one(also):
+            self.waits(q, second)
+            self.set_free(10**9, also)
+
+    def test_a_drive_that_never_answers_holds_nothing_up(self):
+        dead, also = threading.Event(), self.dir / "also"
+        also.mkdir()
+        self.addCleanup(dead.set)
+        self.free[str(also)] = dead
+        q = self.queue(min_free=1000, space_also=[also])
+        began = time.time()
+        jobs = self.add(q, *(f"/files/{n}.bin" for n in range(6)))
+        q.wait_idle()
+        self.assertEqual({j.state for j in jobs}, {DONE})
+        self.assertLess(time.time() - began, 3)  # waited for once, not once for each download
+        self.assertEqual(self.asked.count(str(also)), 1)
+        began = time.time()
+        q.shutdown()
+        self.assertLess(time.time() - began, 1)
+
+    def test_cancel_and_shutdown_do_not_wait_for_a_silent_drive(self):
+        also = self.dir / "also"
+        also.mkdir()
+        for end in (lambda q, job: q.cancel(job.id), lambda q, job: q.shutdown()):
+            dead = self.free[str(also)] = threading.Event()
+            self.addCleanup(dead.set)
+            with mock.patch.object(space, "ANSWER_WAIT", 5):
+                q = self.queue(min_free=1000, space_also=[also])
+                (job,) = self.add(q, "/files/a.bin")
+                self.until(lambda: job.state == "running" and self.server.requests)  # noqa: B023
+                time.sleep(0.2)
+                began = time.time()
+                end(q, job)
+                self.until(lambda: job.state == CANCELLED)  # noqa: B023
+            self.assertLess(time.time() - began, 1)
+            self.assertEqual((self.files(), q._reserved), (["also"], set()))
+            q.shutdown()
+            self.server.requests.clear()
+
+    def test_what_is_written_after_an_answer_is_not_room(self):
+        # One download writes while another is a little short, on its own drive or on the extra one.
+        also = self.dir / "also"
+        also.mkdir()
+        self.server.files["long.bin"] = b"x" * (download.CHUNK * 40)
+        for extra in ((), (also,)):
+            with self.subTest(extra=extra):
+                room = 1000 + download.CHUNK * 40 + self.SIZE - 1  # both, less one byte
+
+                def look(folder, room=room, extra=extra):
+                    if extra and folder == str(self.dir):
+                        return space.Drive(1, "/drive1", 10**9)
+                    written = sum(f.stat().st_size for f in self.dir.iterdir() if f.is_file())
+                    return space.Drive(2, "/drive2", room - written)
+
+                def slow(q, job, n):
+                    time.sleep(0.03)
+                    return not job.cancel.is_set()
+
+                with (
+                    mock.patch.object(space, "look", look),
+                    mock.patch.object(space, "CHECK_EVERY", 0.3),
+                    mock.patch.object(DownloadQueue, "_take", slow),
+                ):
+                    q = self.queue(workers=2, min_free=1000, space_also=extra)
+                    (long,) = self.add(q, "/files/long.bin")
+                    self.until(lambda: long.done)  # noqa: B023
+                    (short,) = self.add(q, "/files/big.bin")
+                    self.waits(q, short)
+                    seen = set()
+                    while long.state == "running":
+                        seen.add(q.snapshot()[1]["waiting"])
+                        time.sleep(0.01)
+                    asked = [r for r in self.server.requests if "big.bin" in r["path"]]
+                    self.assertEqual((seen, len(asked)), ({"space-also" if extra else "space"}, 1))
+                    self.assertEqual((long.state, short.state), (DONE, QUEUED))
+                    q.shutdown()
+                (self.dir / "long.bin").unlink()
+                self.server.requests.clear()
+
+    def test_a_low_answer_does_not_outlive_its_drive(self):
+        self.set_free(10)
+        q = self.queue(min_free=1000)
+        (job,) = self.add(q, "/files/a.bin")
+        self.waits(q, job)
+        dead = self.free[str(self.dir)] = threading.Event()
+        self.addCleanup(dead.set)
+        q.wait_idle()
+        self.assertEqual(job.state, DONE)
+
+    def test_a_drive_that_cannot_be_asked_holds_nothing_back(self):
+        self.free[str(self.dir)] = OSError("no")
+        q = self.queue(min_free=1000)
+        (job,) = self.add(q, "/files/a.bin")
+        q.wait_idle()
+        self.assertEqual(job.state, DONE)
+
+    def test_no_size_goes_by_the_limit_alone(self):
+        self.set_free(1000)
+        q = self.queue(min_free=1000)
+        (job,) = self.add(q, "/nolength/a.bin")
+        q.wait_idle()
+        self.assertEqual(job.state, DONE)
+
+    def test_changing_the_limit_while_downloads_wait(self):
+        self.set_free(500)
+        q = self.queue(min_free=1000)
+        (job,) = self.add(q, "/files/a.bin")
+        self.waits(q, job)
+        q.set_min_free(0)
+        q.wait_idle()
+        self.assertEqual((job.state, q.low_space()), (DONE, {}))
+        for bad in (-1, 1.5, "5G", True, None):
+            with self.assertRaises(ValueError):
+                q.set_min_free(bad)
+
+    def test_a_retry_is_not_held(self):
+        # Once it runs it finishes, like a download that is running when quiet hours end.
+        q = self.queue(retries=3, min_free=1000)
+        (job,) = self.add(q, "/resume/big.bin")
+        self.until(lambda: job.message.startswith("retry") or job.state == DONE)
+        self.set_free(0)
+        q.wait_idle()
+        self.assertEqual((job.state, job.attempts), (DONE, 2))
+
+    def test_a_full_disk_in_plain_words(self):
+        for code in (errno.ENOSPC, errno.EDQUOT):
+            with mock.patch.object(
+                DownloadQueue, "_take", side_effect=OSError(code, "No space left on device")
+            ):
+                q = self.queue()
+                (job,) = self.add(q, "/files/a.bin")
+                q.wait_idle()
+            self.assertEqual((job.state, job.message, self.files()), (FAILED, "the disk is full", []))
+
+    def test_the_state_names_the_limit_and_the_drives(self):
+        from dlqueue.web import DownloadAPI
+
+        self.set_free(500)
+        q = self.queue()
+        api = DownloadAPI(q)
+        self.assertIsNone(api.state()["download_low_space"])
+        q.set_min_free(1000)
+        self.assertEqual(api.state()["download_low_space"], {"limit": 1000, "held": 0, "drives": []})
+        (job,) = self.add(q, "/files/a.bin")
+        self.waits(q, job)
+        self.assertEqual(
+            api.state()["download_low_space"],
+            {"limit": 1000, "held": 1, "drives": [{"mount": "/drive1", "free": 500, "own": True}]},
+        )
+        self.assertNotIn("_ask_after", api.state()["downloads"][0])
+        q.cancel(job.id)
+        self.assertEqual(api.state()["download_low_space"]["drives"], [])
+
+    def test_a_real_drive(self):
+        mock.patch.stopall()
+        drive = space.look(str(self.dir))
+        self.assertTrue(drive.free > 0 and Path(drive.mount).is_mount())
+        with self.assertRaises(OSError):
+            space.look(str(self.dir / "gone"))
 
 
 class SpeedAndHoursTests(unittest.TestCase):

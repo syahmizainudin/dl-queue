@@ -516,7 +516,20 @@ class DownloadAPI:
             "download_hours": format_hours(q.hours),
             "download_waiting": q.waiting_for_hours(),
             "download_lanes": [{**x, "hours": format_hours(x["hours"])} for x in q.lanes_state()],
+            "download_low_space": self.low_space(),
         }
+
+    def low_space(self) -> dict | None:
+        """The limit, how many downloads wait for space and the drives they wait for, or None when no
+        limit is set. ``own``: a download that waits goes to that drive (else it is a ``space_also`` one)."""
+        if not self.queue.min_free:
+            return None
+        low = self.queue.low_space()
+        drives: dict[int, dict] = {}
+        for drive, own in low.values():
+            row = drives.setdefault(drive.device, {"mount": drive.mount, "free": drive.free, "own": False})
+            row["own"] = row["own"] or own
+        return {"limit": self.queue.min_free, "held": len(low), "drives": list(drives.values())}
 
     def post(self, action: str, body: dict) -> tuple[int, dict]:
         q = self.queue

@@ -2,6 +2,12 @@
 
 Each release has a `## <version>` section. The release pipeline publishes that section as the GitHub release notes, and refuses to release a version without one.
 
+## 0.9.0
+
+- **Space to keep free:** with `DownloadQueue(min_free=)`, a download stays queued while its drive has less than that free, and starts by itself when there is room again. One whose size turns out not to fit goes back to waiting before anything is written, and keeps its `.part` when it was carried on. `space_also=` names folders on other drives that must have the room too, such as the drive a virtual disk is on. `set_min_free()` changes it live. Off by default; a drive that can't be asked holds nothing back.
+- `/api/state` adds `download_low_space`, and each download a `waiting` ("space", "space-also" or "").
+- A download that fails because the disk is full says so in plain words.
+
 ## 0.8.0
 
 - **For hosts that save their jobs: carrying on after a restart.** With `DownloadQueue(keep_parts=True)`, a running download gets a safe point every 64 MB or every minute (`job.resume`: its file name, proof and the size that is surely on the disk), and `shutdown` keeps its `.part`. `add(..., resume=)` continues from there in a new process, also after a kill or a power cut: what follows the safe point is cut off and fetched again, and a file that changed on the server starts over. Off by default: `dl-queue` itself still leaves nothing behind.
